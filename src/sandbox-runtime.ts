@@ -283,6 +283,7 @@ export function createSandboxedBashOps(
 ): BashOperations {
   return {
     async exec(command, cwd, { onData, signal, timeout, env }) {
+      if (signal?.aborted) throw new Error("aborted");
       if (!existsSync(cwd)) throw new Error(`Working directory does not exist: ${cwd}`);
 
       const { shell, args } = getShellConfig(shellPath);
@@ -296,20 +297,15 @@ export function createSandboxedBashOps(
         process.platform === "darwin" && socksProxyPort !== undefined
           ? `ssh() { /usr/bin/ssh -o 'ProxyCommand=/usr/bin/nc -X 5 -x localhost:${socksProxyPort} %h %p' "$@"; }; `
           : "";
-      const wrappedCommand = await manager.wrapWithSandbox(`${sshProxyCommand}${command}`, shell);
+      const commandToWrap = `${sshProxyCommand}${command}`;
+      const wrappedCommand = await manager.wrapWithSandbox(commandToWrap, shell);
 
-      const child = spawn(shell, [...args, wrappedCommand], {
-        cwd,
-        env,
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-
+      let child: ChildProcess | undefined;
       let timedOut = false;
       let timeoutHandle: NodeJS.Timeout | undefined;
 
       const killProcessGroup = () => {
-        if (!child.pid) return;
+        if (!child?.pid) return;
         try {
           process.kill(-child.pid, "SIGKILL");
         } catch {
@@ -317,18 +313,27 @@ export function createSandboxedBashOps(
         }
       };
 
-      if (timeout !== undefined && timeout > 0) {
-        timeoutHandle = setTimeout(() => {
-          timedOut = true;
-          killProcessGroup();
-        }, timeout * 1000);
-      }
-
-      child.stdout?.on("data", onData);
-      child.stderr?.on("data", onData);
-      signal?.addEventListener("abort", killProcessGroup, { once: true });
-
       try {
+        if (signal?.aborted) throw new Error("aborted");
+
+        child = spawn(shell, [...args, wrappedCommand], {
+          cwd,
+          env,
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+
+        if (timeout !== undefined && timeout > 0) {
+          timeoutHandle = setTimeout(() => {
+            timedOut = true;
+            killProcessGroup();
+          }, timeout * 1000);
+        }
+
+        child.stdout?.on("data", onData);
+        child.stderr?.on("data", onData);
+        signal?.addEventListener("abort", killProcessGroup, { once: true });
+
         const exitCode = await waitForChildProcess(child);
         if (signal?.aborted) throw new Error("aborted");
         if (timedOut) throw new Error(`timeout:${timeout}`);
@@ -336,7 +341,10 @@ export function createSandboxedBashOps(
       } finally {
         if (timeoutHandle) clearTimeout(timeoutHandle);
         signal?.removeEventListener("abort", killProcessGroup);
-        manager.cleanupAfterCommand();
+        // When the runtime skips wrapping, it returns commandToWrap unchanged without
+        // incrementing Linux's active mount-point count. Skipping cleanup in that case
+        // avoids decrementing the count for another sandboxed command in this process.
+        if (wrappedCommand !== commandToWrap) manager.cleanupAfterCommand();
       }
     },
   };
