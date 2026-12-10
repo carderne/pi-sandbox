@@ -152,6 +152,13 @@ process, but they are not intercepted: the filesystem policy and
 themselves rather than through `bash`. Only enable tools you would trust with
 pi's own access.
 
+**Fail-closed initialization.** If sandbox initialization fails (for example,
+missing dependencies or an unsupported platform) or has not completed yet,
+`pi-sandbox` blocks `bash`, `!` commands, and the `read`, `write`, and `edit`
+tools rather than silently falling back to unsandboxed host execution. Use
+`/sandbox-enable` to retry once the issue is resolved, or `/sandbox-disable`
+(or `--no-sandbox` / `"enabled": false`) to explicitly disable sandboxing.
+
 When a block is triggered, a permission prompt with four options temporarily
 replaces the input editor, like other Pi dialogs; the input draft is restored
 afterwards. Concurrent requests are queued per extension instance. Operation

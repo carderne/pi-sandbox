@@ -1,3 +1,5 @@
+import type { ISandboxManager } from "@carderne/sandbox-runtime";
+
 import { createSandboxManager } from "@carderne/sandbox-runtime";
 import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
@@ -49,8 +51,15 @@ import {
   warnIfLinuxUnenforcedGlobs,
 } from "./ui.ts";
 
-export default function (pi: ExtensionAPI) {
-  const sandboxManager = createSandboxManager();
+type SandboxState = "pending" | "initializing" | "enabled" | "disabled" | "failed" | "closed";
+
+const PROTECTED_TOOLS = new Set(["bash", "read", "write", "edit"]);
+
+export function registerSandboxExtension(
+  pi: ExtensionAPI,
+  createManager: () => ISandboxManager = createSandboxManager,
+) {
+  const sandboxManager = createManager();
   pi.registerFlag("no-sandbox", {
     description: "Disable OS-level sandboxing for bash commands",
     type: "boolean",
@@ -62,10 +71,31 @@ export default function (pi: ExtensionAPI) {
   // bash tool against the session cwd, so this cwd is never used to run commands.
   const localBash = createBashToolDefinition(process.cwd());
 
-  let sandboxEnabled = false;
-  let sandboxInitialized = false;
+  let sandboxState: SandboxState = "pending";
+  let sandboxFailure: string | undefined;
+  let lifecycleVersion = 0;
+  let lifecycle: Promise<void> = Promise.resolve();
   let projectTrusted = false;
   const allowances: SessionAllowances = { domains: [], readPaths: [], writePaths: [] };
+
+  function executionBlockReason(): string | undefined {
+    if (sandboxState === "enabled" || sandboxState === "disabled") return undefined;
+    const detail = sandboxFailure ? `: ${sandboxFailure}` : "";
+    const guidance =
+      sandboxState === "closed"
+        ? "Session is closed."
+        : "Use /sandbox-enable to retry or /sandbox-disable to explicitly disable the sandbox.";
+    return `Sandbox ${sandboxState}${detail}. Protected tools are blocked. ${guidance}`;
+  }
+
+  function enqueueLifecycle<T>(operation: () => Promise<T>): Promise<T> {
+    const result = lifecycle.then(operation);
+    lifecycle = result.then(
+      () => {},
+      () => {},
+    );
+    return result;
+  }
 
   const effectiveAllowances = (cwd: string) =>
     resolveAllowances(loadConfig(cwd, projectTrusted), allowances);
@@ -76,7 +106,7 @@ export default function (pi: ExtensionAPI) {
   const effectiveWritePaths = (cwd: string) => effectiveAllowances(cwd).writePaths;
 
   async function refreshSandbox(cwd: string): Promise<void> {
-    if (!sandboxInitialized) return;
+    if (sandboxState !== "enabled") return;
     try {
       updateSandboxConfig(sandboxManager, loadConfig(cwd, projectTrusted), allowances, cwd);
     } catch (error) {
@@ -140,65 +170,96 @@ export default function (pi: ExtensionAPI) {
     ctx: Parameters<typeof warnIfAllDomainsAllowed>[0],
     setProxyEnvironment: boolean,
   ): Promise<boolean> {
-    if (sandboxEnabled) {
+    if (sandboxState === "closed") return false;
+    if (sandboxState === "enabled") {
       ctx.ui.notify("Sandbox is already enabled", "info");
       return false;
     }
-
-    const config = loadConfig(ctx.cwd, projectTrusted);
-    const platform = process.platform;
-    if (!supportsSandboxPlatform(platform)) {
-      ctx.ui.notify(`Sandbox not supported on ${platform}`, "warning");
+    if (sandboxState === "initializing") {
+      ctx.ui.notify("Sandbox is initializing", "info");
       return false;
     }
 
-    try {
-      await initializeSandbox(sandboxManager, config, allowances, ctx.cwd);
-      if (setProxyEnvironment && supportsNodeEnvProxy(process.versions.node)) {
-        process.env.NODE_USE_ENV_PROXY ??= "1";
+    const needsReset = sandboxState === "failed";
+    const version = ++lifecycleVersion;
+    sandboxState = "initializing";
+    sandboxFailure = undefined;
+    return enqueueLifecycle(async () => {
+      if (version !== lifecycleVersion) return false;
+      try {
+        // A failed attempt may have left partial runtime state. Retry only after cleanup.
+        if (needsReset) {
+          await sandboxManager.reset();
+          if (version !== lifecycleVersion) return false;
+        }
+        const config = loadConfig(ctx.cwd, projectTrusted);
+        if (!supportsSandboxPlatform(process.platform)) {
+          throw new Error(`Sandbox not supported on ${process.platform}`);
+        }
+        await initializeSandbox(sandboxManager, config, allowances, ctx.cwd);
+        // A disable/shutdown requested while initialization was pending takes precedence.
+        if (version !== lifecycleVersion) return false;
+        if (setProxyEnvironment && supportsNodeEnvProxy(process.versions.node)) {
+          process.env.NODE_USE_ENV_PROXY ??= "1";
+        }
+        resetPermissionPrompts(pi);
+        sandboxState = "enabled";
+        warnIfAllDomainsAllowed(ctx, config);
+        warnIfLinuxUnenforcedGlobs(ctx, config);
+        updateStatus(ctx, config);
+        return true;
+      } catch (error) {
+        if (version !== lifecycleVersion) return false;
+        sandboxState = "failed";
+        sandboxFailure = error instanceof Error ? error.message : String(error);
+        cancelPermissionPrompts(pi);
+        clearSessionAllowances(allowances);
+        ctx.ui.setStatus(
+          "sandbox",
+          ctx.ui.theme.fg("error", "Sandbox failed: protected tools blocked"),
+        );
+        ctx.ui.notify(`Sandbox initialization failed: ${sandboxFailure}`, "error");
+        try {
+          await sandboxManager.reset();
+        } catch {
+          // Cleanup failure must not turn a failed sandbox into an explicit disable.
+        }
+        return false;
       }
-      resetPermissionPrompts(pi);
-      sandboxEnabled = true;
-      sandboxInitialized = true;
-      warnIfAllDomainsAllowed(ctx, config);
-      warnIfLinuxUnenforcedGlobs(ctx, config);
-      updateStatus(ctx, config);
-      return true;
-    } catch (error) {
-      sandboxEnabled = false;
-      ctx.ui.notify(
-        `Sandbox initialization failed: ${error instanceof Error ? error.message : error}`,
-        "error",
-      );
-      return false;
-    }
+    });
   }
 
   async function disableSandbox(
     ctx: Parameters<typeof warnIfAllDomainsAllowed>[0],
   ): Promise<boolean> {
-    if (!sandboxEnabled) {
+    if (sandboxState === "closed") return false;
+    if (sandboxState === "disabled") {
       ctx.ui.notify("Sandbox is already disabled", "info");
       return false;
     }
 
-    cancelPermissionPrompts(pi);
-    if (sandboxInitialized) {
+    const needsReset =
+      sandboxState === "enabled" || sandboxState === "initializing" || sandboxState === "failed";
+    ++lifecycleVersion;
+    sandboxState = "disabled";
+    sandboxFailure = undefined;
+    // Abort existing prompts without leaving future explicit access requests cancelled.
+    resetPermissionPrompts(pi);
+    clearSessionAllowances(allowances);
+    ctx.ui.setStatus("sandbox", "");
+    if (!needsReset) return true;
+    return enqueueLifecycle(async () => {
       try {
         await sandboxManager.reset();
       } catch {
-        // Ignore cleanup errors.
+        // The user explicitly chose local execution; cleanup is best-effort.
       }
-    }
-    sandboxEnabled = false;
-    sandboxInitialized = false;
-    clearSessionAllowances(allowances);
-    ctx.ui.setStatus("sandbox", "");
-    return true;
+      return true;
+    });
   }
 
   async function toggleSandbox(ctx: Parameters<typeof warnIfAllDomainsAllowed>[0]): Promise<void> {
-    if (sandboxEnabled) {
+    if (sandboxState === "enabled") {
       if (await disableSandbox(ctx)) ctx.ui.notify("Sandbox disabled", "info");
       return;
     }
@@ -258,7 +319,9 @@ export default function (pi: ExtensionAPI) {
         const config = loadConfig(ctx.cwd, projectTrusted);
         const effective = resolveAllowances(config, allowances);
         const status = {
-          enabled: sandboxEnabled,
+          enabled: sandboxState === "enabled",
+          state: sandboxState,
+          ...(sandboxFailure === undefined ? {} : { failureReason: sandboxFailure }),
           cwd: ctx.cwd,
           network: {
             disabled: config.network?.disabled ?? false,
@@ -361,12 +424,14 @@ export default function (pi: ExtensionAPI) {
     ...localBash,
     label: "bash (sandboxed)",
     async execute(id, params, signal, onUpdate, ctx) {
+      const blocked = executionBlockReason();
+      if (blocked) throw new Error(blocked);
       const runBash = () => {
         const settings = SettingsManager.create(ctx.cwd, undefined, { projectTrusted });
         const userShellPath = settings.getShellPath();
         return createBashToolDefinition(ctx.cwd, {
           operations:
-            sandboxEnabled && sandboxInitialized
+            sandboxState === "enabled"
               ? createSandboxedBashOps(
                   sandboxManager,
                   userShellPath,
@@ -398,7 +463,13 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("user_bash", async (event, ctx) => {
-    if (!sandboxEnabled || !sandboxInitialized) return;
+    const blocked = executionBlockReason();
+    if (blocked) {
+      return {
+        result: { output: blocked, exitCode: 1, cancelled: false, truncated: false },
+      };
+    }
+    if (sandboxState !== "enabled") return;
 
     const userShellPath = SettingsManager.create(ctx.cwd, undefined, {
       projectTrusted,
@@ -438,12 +509,16 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("tool_call", async (event, ctx) => {
-    if (!sandboxEnabled) return;
+    const blocked = executionBlockReason();
+    if (blocked && PROTECTED_TOOLS.has(event.toolName)) {
+      return { block: true, reason: blocked };
+    }
+    if (sandboxState !== "enabled") return;
     const config = loadConfig(ctx.cwd, projectTrusted);
     if (!config.enabled) return;
     const { projectPath, globalPath } = getConfigPaths(ctx.cwd);
 
-    if (sandboxInitialized && !config.network?.disabled && isToolCallEventType("bash", event)) {
+    if (!config.network?.disabled && isToolCallEventType("bash", event)) {
       for (const domain of extractDomainsFromCommand(event.input.command)) {
         if (!domainIsAllowed(domain, effectiveDomains(ctx.cwd))) {
           const choice = await promptDomainBlock(
@@ -532,12 +607,12 @@ export default function (pi: ExtensionAPI) {
       registerAccessTools();
     }
     if (pi.getFlag("no-sandbox") as boolean) {
-      sandboxEnabled = false;
+      await disableSandbox(ctx);
       ctx.ui.notify("Sandbox disabled via --no-sandbox", "warning");
       return;
     }
     if (!loadConfig(ctx.cwd, projectTrusted).enabled) {
-      sandboxEnabled = false;
+      await disableSandbox(ctx);
       ctx.ui.notify("Sandbox disabled via config", "info");
       return;
     }
@@ -545,13 +620,24 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async () => {
+    const needsReset =
+      sandboxState === "enabled" || sandboxState === "initializing" || sandboxState === "failed";
+    ++lifecycleVersion;
+    sandboxState = "closed";
+    sandboxFailure = undefined;
     cancelPermissionPrompts(pi);
-    if (!sandboxInitialized) return;
-    try {
-      await sandboxManager.reset();
-    } catch {
-      // Ignore cleanup errors.
+    clearSessionAllowances(allowances);
+    if (!needsReset) {
+      await lifecycle;
+      return;
     }
+    await enqueueLifecycle(async () => {
+      try {
+        await sandboxManager.reset();
+      } catch {
+        // Keep the closed state even if runtime cleanup fails.
+      }
+    });
   });
 
   pi.registerShortcut(Key.alt("s"), {
@@ -600,7 +686,12 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("sandbox", {
     description: "Show sandbox configuration",
     handler: async (_args, ctx) => {
-      if (!sandboxEnabled) {
+      const blocked = executionBlockReason();
+      if (blocked) {
+        ctx.ui.notify(blocked, "error");
+        return;
+      }
+      if (sandboxState === "disabled") {
         ctx.ui.notify("Sandbox is disabled", "info");
         return;
       }
@@ -614,4 +705,8 @@ export default function (pi: ExtensionAPI) {
       );
     },
   });
+}
+
+export default function (pi: ExtensionAPI) {
+  registerSandboxExtension(pi);
 }
