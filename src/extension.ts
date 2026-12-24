@@ -22,6 +22,7 @@ import {
   domainIsAllowed,
   extractDomainsFromCommand,
   matchesPattern,
+  resolveToolPath,
   resolveWritePermission,
 } from "./policy.ts";
 import {
@@ -299,7 +300,7 @@ export default function (pi: ExtensionAPI) {
         if (!input.trim() || !reason.trim())
           throw new Error("Target and reason must not be empty.");
         if (signal?.aborted) throw new Error("Access request cancelled.");
-        const target = kind === "domain" ? input.trim() : canonicalizePath(input, ctx.cwd);
+        const target = kind === "domain" ? input.trim() : resolveToolPath(input, ctx.cwd);
         const config = loadConfig(ctx.cwd, projectTrusted);
         if (
           (kind === "read" && readPolicy(target, ctx.cwd, config) === "deny") ||
@@ -463,9 +464,21 @@ export default function (pi: ExtensionAPI) {
       }
     }
 
-    if (isToolCallEventType("read", event) || isToolCallEventType("edit", event)) {
+    const isRead = isToolCallEventType("read", event);
+    const isEdit = isToolCallEventType("edit", event);
+    const isWrite = isToolCallEventType("write", event);
+    // Resolve the path exactly as pi would (file:// URLs, leading @, read's
+    // alternate spellings, dangling symlinks), then hand that path back to the
+    // tool so it opens the file that was checked rather than re-resolving.
+    let path = "";
+    if (isRead || isEdit || isWrite) {
+      const input = event.input as { path: string };
+      path = resolveToolPath(input.path, ctx.cwd, { readVariants: isRead });
+      input.path = path;
+    }
+
+    if (isRead || isEdit) {
       // edit returns file content to the model, so it needs read access too.
-      const path = canonicalizePath((event.input as { path: string }).path, ctx.cwd);
       const readPermission = readPolicy(path, ctx.cwd, config);
       if (readPermission === "deny") {
         return {
@@ -475,7 +488,7 @@ export default function (pi: ExtensionAPI) {
             `To change this, edit denyRead in:\n  ${projectPath}\n  ${globalPath}`,
         };
       }
-      if (readPermission === "prompt" && isToolCallEventType("read", event)) {
+      if (readPermission === "prompt" && isRead) {
         const choice = await promptReadBlock(
           pi,
           ctx,
@@ -490,8 +503,7 @@ export default function (pi: ExtensionAPI) {
       }
     }
 
-    if (isToolCallEventType("write", event) || isToolCallEventType("edit", event)) {
-      const path = canonicalizePath((event.input as { path: string }).path, ctx.cwd);
+    if (isWrite || isEdit) {
       const writePermission = await resolveWritePermission({
         path,
         allowWrite: effectiveWritePaths(ctx.cwd),

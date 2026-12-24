@@ -1,6 +1,7 @@
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export function decideWritePolicy(
   path: string,
@@ -122,24 +123,103 @@ function expandPath(filePath: string, baseCwd: string = process.cwd()): string {
 }
 
 export function canonicalizePath(filePath: string, baseCwd: string = process.cwd()): string {
-  const absolutePath = expandPath(filePath, baseCwd);
+  return canonicalizeAbsolute(expandPath(filePath, baseCwd));
+}
+
+function lexists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Above the macOS (32) and Linux (40) symlink limits, so a real chain resolves
+// fully; anything longer fails with ELOOP when opened anyway.
+const MAX_SYMLINK_HOPS = 64;
+
+/**
+ * Resolve symlinks in an absolute path, including links whose target does not
+ * exist yet (writing through one creates the target, wherever it is) and
+ * missing trailing components below the deepest existing ancestor.
+ */
+function canonicalizeAbsolute(absolutePath: string, hops = 0): string {
   try {
     return realpathSync.native(absolutePath);
   } catch {
-    const tail: string[] = [];
-    let probe = absolutePath;
-    while (!existsSync(probe)) {
-      const parent = dirname(probe);
-      if (parent === probe) return absolutePath;
-      tail.unshift(basename(probe));
-      probe = parent;
-    }
-    try {
-      return resolve(realpathSync.native(probe), ...tail);
-    } catch {
-      return absolutePath;
-    }
+    // Fall through: some component is missing or is a dangling/looping link.
   }
+  const tail: string[] = [];
+  let probe = absolutePath;
+  while (!lexists(probe)) {
+    const parent = dirname(probe);
+    if (parent === probe) return absolutePath;
+    tail.unshift(basename(probe));
+    probe = parent;
+  }
+  try {
+    return resolve(realpathSync.native(probe), ...tail);
+  } catch {
+    // probe exists but cannot be resolved: a dangling symlink (or a loop).
+  }
+  try {
+    if (hops < MAX_SYMLINK_HOPS && lstatSync(probe).isSymbolicLink()) {
+      const target = resolve(dirname(probe), readlinkSync(probe));
+      return canonicalizeAbsolute(resolve(target, ...tail), hops + 1);
+    }
+  } catch {
+    // Fall back to the unresolved path below.
+  }
+  return absolutePath;
+}
+
+const UNICODE_SPACES = /[  -   　]/g;
+const NARROW_NO_BREAK_SPACE = " ";
+
+/**
+ * Mirror of pi's `resolveToCwd` (path-utils): the path a built-in file tool
+ * will actually open for a given `path` argument. Must stay in sync with pi,
+ * which also strips a leading `@`, normalizes Unicode spaces, expands `~`, and
+ * accepts `file://` URLs.
+ */
+function piResolveToCwd(filePath: string, baseCwd: string): string {
+  let normalized = filePath.replace(UNICODE_SPACES, " ");
+  if (normalized.startsWith("@")) normalized = normalized.slice(1);
+  if (normalized === "~") normalized = homedir();
+  else if (normalized.startsWith("~/")) normalized = resolve(homedir(), normalized.slice(2));
+  else if (normalized.startsWith("file://")) normalized = fileURLToPath(normalized);
+  return resolve(baseCwd, normalized);
+}
+
+/** Mirror of pi's `resolveReadPath`: falls back to alternate spellings. */
+function piResolveReadPath(filePath: string, baseCwd: string): string {
+  const resolved = piResolveToCwd(filePath, baseCwd);
+  if (existsSync(resolved)) return resolved;
+  const nfd = resolved.normalize("NFD");
+  const variants = [
+    resolved.replace(/ (AM|PM)\./gi, `${NARROW_NO_BREAK_SPACE}$1.`),
+    nfd,
+    resolved.replace(/'/g, "’"),
+    nfd.replace(/'/g, "’"),
+  ];
+  return variants.find((variant) => variant !== resolved && existsSync(variant)) ?? resolved;
+}
+
+/**
+ * Canonical path for a built-in file tool's `path` argument, resolved the same
+ * way pi resolves it. The tool_call hook checks this path and then passes it
+ * back to the tool, so the file that is opened is the file that was checked.
+ */
+export function resolveToolPath(
+  filePath: string,
+  baseCwd: string,
+  options: { readVariants?: boolean } = {},
+): string {
+  const resolved = options.readVariants
+    ? piResolveReadPath(filePath, baseCwd)
+    : piResolveToCwd(filePath, baseCwd);
+  return canonicalizeAbsolute(resolved);
 }
 
 // Resolve a glob pattern to absolute form without expanding it.
