@@ -1,6 +1,6 @@
 import type { Component, TUI } from "@earendil-works/pi-tui";
 
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -233,4 +233,60 @@ test("denyRead inside an allowed area blocks read and edit without prompting", a
   }
   assert.equal(await call("read", join(f.root, "normal.txt")), undefined);
   assert.equal(f.prompts(), 0);
+});
+
+test("file tools check the path pi will open, not the path as typed", async (t) => {
+  const f = await fixture(t, false, {
+    enabled: true,
+    filesystem: { allowRead: ["."], allowWrite: ["."], denyWrite: [] },
+  });
+  const outside = realpathSync(mkdtempSync(join(tmpdir(), "pi-sandbox-outside-")));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const secret = join(outside, "outside.txt");
+  writeFileSync(secret, "canary");
+  symlinkSync(join(outside, "created.txt"), join(f.root, "link"));
+  symlinkSync(join(outside, "missing-dir"), join(f.root, "dirlink"));
+  symlinkSync(secret, join(f.root, "it’s.txt"));
+  writeFileSync(join(f.root, "inside.txt"), "ok");
+
+  const call = (toolName: string, path: string) => {
+    const input: Record<string, unknown> =
+      toolName === "edit"
+        ? { path, edits: [] }
+        : toolName === "write"
+          ? { path, content: "x" }
+          : { path };
+    return { input, result: f.handlers.get("tool_call")!({ toolName, input }, f.ctx) };
+  };
+  // Each case must reach a permission prompt for the real (outside) target.
+  const expectPrompt = async (toolName: string, path: string, expected: string) => {
+    const before = f.prompts();
+    const { input, result } = call(toolName, path);
+    await setImmediate();
+    assert.equal(f.prompts(), before + 1, `${toolName} ${path} should prompt`);
+    assert.equal(input.path, expected);
+    f.send("\x1b");
+    const outcome = await result;
+    assert.equal(outcome?.block, true, `${toolName} ${path} should be blocked`);
+  };
+
+  for (const tool of ["read", "edit", "write"]) {
+    await expectPrompt(tool, `file://${secret}`, secret);
+    await expectPrompt(tool, `@${secret}`, secret);
+  }
+  await expectPrompt("write", "link", join(outside, "created.txt"));
+  await expectPrompt(
+    "write",
+    "dirlink/sub/file.txt",
+    join(outside, "missing-dir", "sub", "file.txt"),
+  );
+  await expectPrompt("read", "it's.txt", secret);
+
+  // Paths inside the project are still allowed silently, and rewritten to
+  // their canonical absolute form.
+  for (const tool of ["read", "edit", "write"]) {
+    const { input, result } = call(tool, "inside.txt");
+    assert.equal(await result, undefined);
+    assert.equal(input.path, join(f.root, "inside.txt"));
+  }
 });

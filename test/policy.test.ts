@@ -201,3 +201,15 @@ test("read policy: the most specific matching rule wins, allowRead wins a tie", 
   assert.equal(decideReadPolicy(join(root, "other.txt"), [project], [root], project), "prompt");
   assert.equal(decideReadPolicy(join(root, "other.txt"), [project], [], project), "prompt");
 });
+
+test("canonicalizePath follows dangling symlinks and survives loops", () => {
+  const root = canonicalizePath(mkdtempSync(join(tmpdir(), "pi-sandbox-dangling-")));
+  const outside = canonicalizePath(mkdtempSync(join(tmpdir(), "pi-sandbox-dangling-out-")));
+  symlinkSync(join(outside, "a"), join(root, "one"));
+  symlinkSync(join(root, "two"), join(outside, "a")); // one -> a -> two (missing)
+  assert.equal(canonicalizePath("one", root), join(root, "two"));
+  assert.equal(canonicalizePath("one/x/y", root), join(root, "two", "x", "y"));
+  symlinkSync(join(root, "loop-b"), join(root, "loop-a"));
+  symlinkSync(join(root, "loop-a"), join(root, "loop-b"));
+  assert.ok(canonicalizePath("loop-a", root).startsWith(root));
+});
