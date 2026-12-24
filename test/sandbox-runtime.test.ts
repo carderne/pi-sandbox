@@ -1,11 +1,19 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { mock, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { SandboxManager } from "@carderne/sandbox-runtime";
+import { createSandboxManager, SandboxManager } from "@carderne/sandbox-runtime";
 import assert from "node:assert/strict";
 
 import { DEFAULT_CONFIG, mergeConfigLayers } from "../src/config.ts";
@@ -28,7 +36,7 @@ function createExecTestContext(t: TestContext) {
   const backgroundPidPaths: string[] = [];
 
   // Exercise exec without an OS sandbox session: identity wrap, no SSH proxy.
-  mock.method(SandboxManager, "wrapWithSandbox", async (command: string) => command);
+  const wrap = mock.method(SandboxManager, "wrapWithSandbox", async (command: string) => command);
   t.after(() => {
     try {
       for (const pidPath of backgroundPidPaths) terminateRecordedProcess(pidPath);
@@ -41,6 +49,7 @@ function createExecTestContext(t: TestContext) {
   return {
     cwd,
     exec: createSandboxedBashOps(SandboxManager, undefined, false).exec,
+    wrap,
     trackBackgroundProcess: (pidPath: string) => backgroundPidPaths.push(pidPath),
   };
 }
@@ -461,6 +470,23 @@ test("exec returns a nonzero exit code", async (t) => {
   assert.deepEqual(await exec("exit 7", cwd, { onData: () => {} }), { exitCode: 7 });
 });
 
+test("exec cleans up after a wrapped command completes", async (t) => {
+  const { cwd, exec, wrap } = createExecTestContext(t);
+  const cleanup = mock.method(SandboxManager, "cleanupAfterCommand", () => {});
+  wrap.mock.mockImplementation(async (command: string) => `true; ${command}`);
+
+  assert.deepEqual(await exec("exit 0", cwd, { onData: () => {} }), { exitCode: 0 });
+  assert.equal(cleanup.mock.callCount(), 1);
+});
+
+test("exec skips cleanup when the runtime returns the original command", async (t) => {
+  const { cwd, exec } = createExecTestContext(t);
+  const cleanup = mock.method(SandboxManager, "cleanupAfterCommand", () => {});
+
+  assert.deepEqual(await exec("exit 0", cwd, { onData: () => {} }), { exitCode: 0 });
+  assert.equal(cleanup.mock.callCount(), 0);
+});
+
 test("exec rejects after its command timeout", async (t) => {
   const { cwd, exec } = createExecTestContext(t);
 
@@ -469,6 +495,141 @@ test("exec rejects after its command timeout", async (t) => {
     new Error("timeout:0.05"),
   );
 });
+
+test("exec skips wrapping an already aborted command", async (t) => {
+  const { cwd, exec, wrap } = createExecTestContext(t);
+  const marker = join(cwd, "started");
+  const cleanup = mock.method(SandboxManager, "cleanupAfterCommand", () => {});
+  const controller = new AbortController();
+  controller.abort();
+
+  await assert.rejects(
+    exec(`printf started > ${shellQuote(marker)}`, cwd, {
+      onData: () => {},
+      signal: controller.signal,
+    }),
+    new Error("aborted"),
+  );
+  assert.equal(existsSync(marker), false);
+  assert.equal(wrap.mock.callCount(), 0);
+  assert.equal(cleanup.mock.callCount(), 0);
+});
+
+test("exec skips spawning and cleans up when aborted during wrapping", async (t) => {
+  const { cwd, exec, wrap } = createExecTestContext(t);
+  const marker = join(cwd, "started");
+  const controller = new AbortController();
+  const cleanup = mock.method(SandboxManager, "cleanupAfterCommand", () => {});
+  wrap.mock.mockImplementation(async (command: string) => {
+    await Promise.resolve();
+    controller.abort();
+    return `true; ${command}`;
+  });
+
+  await assert.rejects(
+    exec(`printf started > ${shellQuote(marker)}`, cwd, {
+      onData: () => {},
+      signal: controller.signal,
+    }),
+    new Error("aborted"),
+  );
+  assert.equal(existsSync(marker), false);
+  assert.equal(cleanup.mock.callCount(), 1);
+});
+
+test("exec skips cleanup when aborted during a wrap that returns the original command", async (t) => {
+  const { cwd, exec, wrap } = createExecTestContext(t);
+  const controller = new AbortController();
+  const cleanup = mock.method(SandboxManager, "cleanupAfterCommand", () => {});
+  wrap.mock.mockImplementation(async (command: string) => {
+    controller.abort();
+    return command;
+  });
+
+  await assert.rejects(
+    exec("exit 0", cwd, { onData: () => {}, signal: controller.signal }),
+    new Error("aborted"),
+  );
+  assert.equal(cleanup.mock.callCount(), 0);
+});
+
+test("exec cleans up a wrapped command when spawn throws", async (t) => {
+  const { cwd, exec, wrap } = createExecTestContext(t);
+  const cleanup = mock.method(SandboxManager, "cleanupAfterCommand", () => {});
+  wrap.mock.mockImplementation(async (command: string) => `true; ${command}`);
+
+  await assert.rejects(exec("exit 0", cwd, { onData: () => {}, env: { PI_TEST_ENV: "\0" } }), {
+    code: "ERR_INVALID_ARG_VALUE",
+  });
+  assert.equal(cleanup.mock.callCount(), 1);
+});
+
+test(
+  "exec pairs cleanup with actual wrapping in the sandbox runtime",
+  { skip: !supportsSandboxPlatform() },
+  async (t) => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), "pi-sandbox-exec-runtime-")));
+    const manager = createSandboxManager();
+    t.after(async () => {
+      try {
+        await manager.reset();
+      } finally {
+        rmSync(cwd, { recursive: true, force: true });
+      }
+    });
+
+    const cleanup = t.mock.method(manager, "cleanupAfterCommand");
+    const wrapWithSandbox = manager.wrapWithSandbox.bind(manager);
+    let wrappedCommand: string | undefined;
+    let controller: AbortController | undefined;
+    manager.wrapWithSandbox = async (...args) => {
+      const result = await wrapWithSandbox(...args);
+      wrappedCommand = result;
+      controller?.abort();
+      return result;
+    };
+    const { exec } = createSandboxedBashOps(manager, undefined, false);
+    const network = { disabled: true, allowedDomains: [], deniedDomains: [] };
+
+    manager.updateConfig(
+      buildRuntimeConfig(
+        {
+          network,
+          filesystem: { disabled: true, allowWrite: [], denyRead: [], denyWrite: [] },
+        },
+        undefined,
+        process.platform,
+        cwd,
+      ),
+    );
+    const unwrappedCommand = "exit 0";
+    assert.deepEqual(await exec(unwrappedCommand, cwd, { onData: () => {} }), { exitCode: 0 });
+    assert.equal(wrappedCommand, unwrappedCommand);
+    assert.equal(cleanup.mock.callCount(), 0);
+
+    manager.updateConfig(
+      buildRuntimeConfig(
+        {
+          network,
+          filesystem: { allowRead: [cwd], allowWrite: [cwd], denyRead: [], denyWrite: [] },
+        },
+        undefined,
+        process.platform,
+        cwd,
+      ),
+    );
+    controller = new AbortController();
+    const marker = join(cwd, "started");
+    const command = `printf started > ${shellQuote(marker)}`;
+    await assert.rejects(
+      exec(command, cwd, { onData: () => {}, signal: controller.signal }),
+      new Error("aborted"),
+    );
+    assert.notEqual(wrappedCommand, command);
+    assert.equal(existsSync(marker), false);
+    assert.equal(cleanup.mock.callCount(), 1);
+  },
+);
 
 test("exec rejects when an in-flight command is aborted", async (t) => {
   const { cwd, exec } = createExecTestContext(t);
