@@ -1,8 +1,14 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { type SandboxRuntimeConfig } from "@carderne/sandbox-runtime";
-import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
+import {
+  CONFIG_DIR_NAME,
+  type ExtensionAPI,
+  type ExtensionContext,
+  getAgentDir,
+} from "@earendil-works/pi-coding-agent";
 
 export type SandboxConfig = Omit<SandboxRuntimeConfig, "network" | "filesystem"> & {
   /**
@@ -237,6 +243,9 @@ function readJsonConfig(configPath: string, warn: boolean): SandboxConfigFile {
  * grant would silently overwrite (and destroy) the user's existing config.
  */
 function readConfigForWrite(configPath: string): SandboxConfigFile {
+  if (configPath === getScriptPath()) {
+    throw new Error(`Allowed for this session only. To keep it, add it to ${configPath}`);
+  }
   if (!existsSync(configPath)) return {};
   try {
     return parseConfig(configPath);
@@ -248,18 +257,47 @@ function readConfigForWrite(configPath: string): SandboxConfigFile {
   }
 }
 
+/** Global only: a project must not be able to run code just by being opened. */
+function getScriptPath(): string {
+  return join(getAgentDir(), "sandbox.js");
+}
+
+/** The global config as code, used instead of sandbox.json. Throws if it has no usable config. */
+export async function loadScriptConfig(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+): Promise<SandboxConfigFile | undefined> {
+  const scriptPath = getScriptPath();
+  if (!existsSync(scriptPath)) return undefined;
+  const { default: exported } = await import(pathToFileURL(scriptPath).href);
+  const config: unknown = typeof exported === "function" ? await exported(pi, ctx) : exported;
+  if (typeof config !== "object" || config === null || Array.isArray(config)) {
+    throw new Error("it must export a configuration object, or a function that returns one");
+  }
+  return config as SandboxConfigFile;
+}
+
 export function getConfigPaths(cwd: string): { globalPath: string; projectPath: string } {
+  const scriptPath = getScriptPath();
   return {
-    globalPath: join(getAgentDir(), "sandbox.json"),
+    globalPath: existsSync(scriptPath) ? scriptPath : join(getAgentDir(), "sandbox.json"),
     projectPath: join(cwd, CONFIG_DIR_NAME, "sandbox.json"),
   };
 }
 
-export function loadConfig(cwd: string, projectTrusted = true): SandboxConfig {
-  const { globalPath, projectPath } = getConfigPaths(cwd);
-  const globalConfig = readJsonConfig(globalPath, true);
+export function loadConfig(
+  cwd: string,
+  projectTrusted = true,
+  scriptConfig?: SandboxConfigFile,
+): SandboxConfig {
+  const { projectPath } = getConfigPaths(cwd);
+  const globalConfig = scriptConfig ?? readJsonConfig(join(getAgentDir(), "sandbox.json"), true);
   const projectConfig = projectTrusted ? readJsonConfig(projectPath, true) : {};
-  return mergeConfigLayers(DEFAULT_CONFIG, globalConfig, projectConfig);
+  const config = mergeConfigLayers(DEFAULT_CONFIG, globalConfig, projectConfig);
+  if (!scriptConfig) return config;
+  // The script runs outside the sandbox, so sandboxed tools must not be able to change it.
+  const denyWrite = [...(config.filesystem?.denyWrite ?? []), getScriptPath()];
+  return { ...config, filesystem: { ...config.filesystem, denyWrite } as FilesystemConfig };
 }
 
 function writeConfigFile(configPath: string, config: SandboxConfigFile): void {

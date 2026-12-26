@@ -1,8 +1,9 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
+import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import assert from "node:assert/strict";
 
 import {
@@ -14,8 +15,10 @@ import {
   DEFAULT_PERMISSION_PROMPT_TIMEOUT_SECONDS,
   getConfigPaths,
   loadConfig,
+  loadScriptConfig,
   mergeConfigLayers,
 } from "../src/config.ts";
+import { decideWritePolicy } from "../src/policy.ts";
 
 test("omitted settings use their defaults", () => {
   const merged = mergeConfigLayers(DEFAULT_CONFIG, {}, {});
@@ -187,4 +190,69 @@ test("permission writers only persist the property being changed", () => {
       allowWrite: ["/write"],
     },
   });
+});
+
+/** An agent directory of its own, with this sandbox.js in it. */
+function agentDirWithScript(t: TestContext, source: string): string {
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-sandbox-script-"));
+  const original = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  t.after(() => {
+    if (original === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = original;
+    rmSync(agentDir, { recursive: true, force: true });
+  });
+  writeFileSync(join(agentDir, "package.json"), JSON.stringify({ type: "module" }));
+  writeFileSync(join(agentDir, "sandbox.js"), source);
+  return agentDir;
+}
+
+const pi = { getSessionName: () => "name" } as unknown as ExtensionAPI;
+const ctx = { sessionManager: { getSessionId: () => "id" } } as unknown as ExtensionContext;
+
+test("a config means the same in sandbox.js as in sandbox.json", async (t) => {
+  const config = {
+    sandboxUserShell: false,
+    allowProcessSignals: true,
+    network: { allowAllUnixSockets: true, allowedDomains: ["a.test"], deniedDomains: ["b.test"] },
+    filesystem: { denyRead: ["/a"], allowRead: ["/b"], allowWrite: ["/c"], denyWrite: ["/d"] },
+  };
+  const agentDir = agentDirWithScript(t, `export default ${JSON.stringify(config)};`);
+  const fromScript = loadConfig("/project", false, await loadScriptConfig(pi, ctx));
+  writeFileSync(join(agentDir, "sandbox.json"), JSON.stringify(config));
+  const fromJson = loadConfig("/project", false);
+  fromJson.filesystem!.denyWrite!.push(join(agentDir, "sandbox.js"));
+  assert.deepEqual(fromScript, fromJson);
+});
+
+test("sandbox.js computes its rules, and is used instead of sandbox.json", async (t) => {
+  const agentDir = agentDirWithScript(
+    t,
+    `export default async (pi, ctx) => ({
+      filesystem: { denyRead: ["/" + pi.getSessionName(), "/" + ctx.sessionManager.getSessionId()] },
+    });`,
+  );
+  const jsonPath = join(agentDir, "sandbox.json");
+  writeFileSync(jsonPath, JSON.stringify({ filesystem: { denyRead: ["/json"] } }));
+  const config = loadConfig("/project", false, await loadScriptConfig(pi, ctx));
+  assert.deepEqual(config.filesystem?.denyRead, ["/name", "/id"]);
+  assert.equal(getConfigPaths("/project").globalPath, join(agentDir, "sandbox.js"));
+});
+
+test("a rule is not saved over sandbox.js", (t) => {
+  const source = "export default {};";
+  agentDirWithScript(t, source);
+  const { globalPath } = getConfigPaths("/project");
+  assert.throws(() => addReadPathToConfig(globalPath, "/a"), /this session only/);
+  assert.equal(readFileSync(globalPath, "utf-8"), source);
+});
+
+test("sandbox.js cannot be changed by sandboxed tools", async (t) => {
+  const agentDir = agentDirWithScript(t, "export default {};");
+  const { allowWrite = [], denyWrite = [] } =
+    loadConfig(agentDir, true, await loadScriptConfig(pi, ctx)).filesystem ?? {};
+  const policy = (name: string) =>
+    decideWritePolicy(join(agentDir, name), allowWrite, denyWrite, agentDir);
+  assert.equal(policy("sandbox.js"), "deny");
+  assert.equal(policy("other.js"), "allow");
 });
