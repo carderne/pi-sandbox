@@ -13,8 +13,10 @@ import {
   addReadPathToConfig,
   addWritePathToConfig,
   getConfigPaths,
-  loadConfig,
+  loadConfig as loadConfigFiles,
+  loadScriptConfig,
   type SandboxConfig,
+  type SandboxConfigFile,
 } from "./config.ts";
 import {
   canonicalizePath,
@@ -66,8 +68,11 @@ export default function (pi: ExtensionAPI) {
   let sandboxEnabled = false;
   let sandboxInitialized = false;
   let projectTrusted = false;
+  let scriptConfig: SandboxConfigFile | undefined;
+  let scriptError: string | undefined;
   const allowances: SessionAllowances = { domains: [], readPaths: [], writePaths: [] };
 
+  const loadConfig = (cwd: string, trusted: boolean) => loadConfigFiles(cwd, trusted, scriptConfig);
   const effectiveAllowances = (cwd: string) =>
     resolveAllowances(loadConfig(cwd, projectTrusted), allowances);
   const effectiveDomains = (cwd: string) => effectiveAllowances(cwd).domains;
@@ -439,6 +444,8 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("tool_call", async (event, ctx) => {
+    // Its rules are unknown, deny rules included, so nothing may run without them.
+    if (scriptError) return { block: true, reason: scriptError };
     if (!sandboxEnabled) return;
     const config = loadConfig(ctx.cwd, projectTrusted);
     if (!config.enabled) return;
@@ -540,6 +547,17 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     projectTrusted = ctx.isProjectTrusted();
+    if (!pi.getFlag("no-sandbox")) {
+      try {
+        scriptConfig = await loadScriptConfig(pi, ctx);
+      } catch (error) {
+        scriptError =
+          `Sandbox: tools are blocked because sandbox.js failed: ` +
+          `${error instanceof Error ? error.message : error}. Fix it and run /reload.`;
+        ctx.ui.notify(scriptError, "error");
+        return;
+      }
+    }
     if (loadConfig(ctx.cwd, projectTrusted).enableAccessRequestTool === true) {
       registerAccessTools();
     }

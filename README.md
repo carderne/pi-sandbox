@@ -77,6 +77,27 @@ silently ignored there; use literal paths. A one-time warning is shown if your o
 config adds such globs (built-in defaults are excluded). Direct read/write/edit
 tools still honor globs on all platforms.
 
+The global config can be written as code instead, for values that are only known at
+runtime. If `sandbox.js` exists where the global `sandbox.json` would be, it is used
+in its place. It exports the same configuration object, or a function that returns
+it and can be async:
+
+```js
+export default (pi, ctx) => ({
+  filesystem: {
+    allowRead: [".", `/run/user/${process.getuid()}/gnupg`],
+    allowWrite: [".", `/var/tmp/pi/${ctx.sessionManager.getSessionId()}`],
+    denyWrite: [".env", "*.pem"],
+  },
+});
+```
+
+A rule allowed for all projects from a prompt cannot be saved to `sandbox.js`, so it
+lasts for the session; add it to the file to keep it. The script runs outside the
+sandbox when a session starts, so there is no project version, and `write`, `edit`
+and sandboxed commands cannot change it. If it fails, tool calls are blocked until
+it is fixed, since its deny rules are unknown.
+
 Note below that the order of precedence for filesystem read and write are opposite.
 
 ```json

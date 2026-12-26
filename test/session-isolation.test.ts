@@ -48,6 +48,10 @@ function session(cwd: string, projectTrusted = true, hasUI = false) {
       await handlers.get("session_start")!({ reason: "startup" }, ctx);
       assert.deepEqual(errors, []);
     },
+    toolCall: (toolName: string, input: object) =>
+      handlers.get("tool_call")!({ toolName, input }, ctx),
+    errors,
+    startWithErrors: () => handlers.get("session_start")!({ reason: "startup" }, ctx),
     async shutdown() {
       await handlers.get("session_shutdown")!({ reason: "quit" }, ctx);
     },
@@ -250,3 +254,23 @@ test(
     assert.equal(await parent.userBash(command), parentProxy);
   },
 );
+
+test("a failing sandbox.js blocks every tool, since its deny rules are unknown", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-sandbox-script-error-"));
+  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = root;
+  writeFileSync(join(root, "sandbox.js"), "module.exports = () => { throw new Error('boom'); };");
+  const current = session(root);
+  t.after(async () => {
+    await current.shutdown();
+    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+    rmSync(root, { recursive: true, force: true });
+  });
+  await current.startWithErrors();
+  assert.match(current.errors.join(), /sandbox\.js failed: boom/);
+  for (const tool of ["bash", "read", "other"]) {
+    const result = await current.toolCall(tool, { command: "true", path: "file" });
+    assert.equal(result.block, true, tool);
+  }
+});
